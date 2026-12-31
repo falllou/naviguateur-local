@@ -49,11 +49,11 @@ const HOTES = `MAP *.test 127.0.0.1:${serveur.address().port}, MAP * ~NOTFOUND, 
 
 const COMPTE = WINDOWS ? {} : { uid: 65534, gid: 65534 };
 
-/** Tous les processus : [pid, parent, octets]. Sous Linux, la mémoire n'est lue que pour les nôtres. */
+/** Tous les processus : [pid, parent, octets, octets réservés, sous Windows seulement]. Sous Linux, la mémoire n'est lue que pour les nôtres. */
 function processus() {
   if (WINDOWS) {
     const commande =
-      "Get-CimInstance Win32_PerfRawData_PerfProc_Process | ForEach-Object { \"$($_.IDProcess) $($_.CreatingProcessID) $($_.WorkingSetPrivate)\" }";
+      "Get-CimInstance Win32_PerfRawData_PerfProc_Process | ForEach-Object { \"$($_.IDProcess) $($_.CreatingProcessID) $($_.WorkingSetPrivate) $($_.PrivateBytes)\" }";
     const texte = execFileSync("powershell", ["-NoProfile", "-Command", commande], { encoding: "utf8" });
     return texte.trim().split(/\r?\n/).map((l) => l.split(" ").map(Number));
   }
@@ -75,10 +75,28 @@ function memoire(racine) {
     for (const [pid, parent] of tous) if (notres.has(parent)) notres.add(pid);
   }
   let total = 0;
-  for (const [pid, , octets] of tous.filter((p) => notres.has(p[0]))) {
+  let prives = 0;
+  for (const [pid, , octets, reserves] of tous.filter((p) => notres.has(p[0]))) {
     total += octets ?? 1024 * Number(fs.readFileSync(`/proc/${pid}/smaps_rollup`, "utf8").match(/^Pss:\s+(\d+)/m)[1]);
+    prives += reserves ?? 0;
   }
-  return `${Math.round(total / 2 ** 20)} Mo, ${notres.size} processus`;
+  const mo = (n) => Math.round(n / 2 ** 20);
+  return `${mo(total)} Mo${WINDOWS ? ` (${mo(prives)} Mo réservés)` : ""}, ${notres.size} processus`;
+}
+
+// TEMPORAIRE
+function rendre(racine, tout) {
+  const notres = new Set([racine]);
+  const tous = processus();
+  for (let avant = 0; avant !== notres.size; ) {
+    avant = notres.size;
+    for (const [pid, parent] of tous) if (notres.has(parent)) notres.add(pid);
+  }
+  const ps = `Add-Type -Namespace W -Name K -MemberDefinition '[DllImport("kernel32", SetLastError=true)] public static extern bool SetProcessWorkingSetSize(IntPtr p, IntPtr a, IntPtr b); [DllImport("kernel32")] public static extern IntPtr OpenProcess(uint d, bool h, uint p);'
+  Get-CimInstance Win32_Process | Where-Object { @(${[...notres].join()}) -contains $_.ProcessId } | ForEach-Object {
+    $t = if ($_.CommandLine -match '--type=([a-z-]+)') { $Matches[1] } else { 'principal' }
+    if (${tout ? "$true" : "$t -ne 'renderer'"}) { $h = [W.K]::OpenProcess(0x100, $false, $_.ProcessId); "$t $([W.K]::SetProcessWorkingSetSize($h, [IntPtr]-1, [IntPtr]-1))" } }`;
+  return execFileSync("powershell", ["-NoProfile", "-Command", ps], { encoding: "utf8" }).trim().replace(/\r?\n/g, ", ");
 }
 
 async function mesurer(nom, adresses) {
@@ -93,22 +111,63 @@ async function mesurer(nom, adresses) {
     p.fini = new Promise((ok) => p.on("exit", ok));
   } else {
     // Ouverts par un autre programme, ces sites partiraient sous Tor.
-    fs.writeFileSync(path.join(donnees, "reglages.txt"), adresses.map((a) => `autorise=${new URL(a).hostname}\n`).join(""));
+    fs.writeFileSync(path.join(donnees, "reglages.txt"), [...adresses, "http://site8.test/"].map((a) => `autorise=${new URL(a).hostname}\n`).join(""));
     p = lancer(premier, [`--donnees=${donnees}`], { ...env, NAVIGUATEUR_PORT_ESSAIS: String(port), NAVIGUATEUR_ESSAI_HOTES: HOTES }, COMPTE);
   }
   const demander = async (chemin, options) => (await fetch(`http://127.0.0.1:${port}/json/${chemin}`, options)).json();
   await jusqua("démarrage", () => demander("list"));
-  for (const adresse of adresses) {
+  const ouvrir = async (adresse) => {
+    const debut = performance.now();
     if (chrome) await demander(`new?${encodeURIComponent(adresse)}`, { method: "PUT" });
     else await lancer(premier, [`--donnees=${donnees}`, adresse], env, COMPTE).fini;
     const cible = await jusqua(adresse, async () => (await demander("list")).find((c) => c.url === adresse));
     const page = await relier(cible);
     await jusqua(`application prête : ${adresse}`, () => page.evaluer("pret === 1"));
     page.fermer();
-  }
+    return Math.round(performance.now() - debut);
+  };
+  const durees = [];
+  for (const adresse of adresses) durees.push(await ouvrir(adresse));
   await attendre(REPOS);
   const eveilles = (await demander("list")).filter((c) => adresses.includes(c.url)).length;
   console.log(`${nom} : ${memoire(p.pid)}, ${eveilles} onglet(s) éveillé(s) sur ${adresses.length}`);
+  if (process.env.ESSAI_REPOS && adresses.length) {
+    console.log(`  Mo ouverture p4 : ${durees[4]} ms`);
+    const derniere = async () => relier((await demander("list")).find((c) => c.url === adresses.at(-1)));
+    const retour = async (quoi) => {
+      const page = await derniere();
+      const t = [];
+      for (let i = 0; i < 4; i++) {
+        const debut = performance.now();
+        await page.evaluer(`new Promise((ok) => { scrollBy(0, ${i % 2 ? -200 : 200}); requestAnimationFrame(() => requestAnimationFrame(() => ok(document.body.innerHTML.length))) })`);
+        await page.envoyer("Page.captureScreenshot", { format: "jpeg" });
+        t.push(Math.round(performance.now() - debut));
+      }
+      page.fermer();
+      console.log(`  Mo retour ${quoi} : ${t.join(", ")} ms ; ensuite ${memoire(p.pid)}`);
+    };
+    await retour("avant");
+    await attendre(5000);
+    for (const quoi of process.env.ESSAI_REPOS.split(",")) {
+      if (quoi === "pression") {
+        const page = await derniere();
+        await page.envoyer("Memory.simulatePressureNotification", { level: "critical" });
+        page.fermer();
+      } else console.log(`  ${rendre(p.pid, quoi === "tout")}`);
+      await attendre(5000);
+      console.log(`  Mo après ${quoi} : ${memoire(p.pid)}`);
+      if (quoi === "tout") {
+        await attendre(40_000);
+        console.log(`  Mo 40 s plus tard : ${memoire(p.pid)}`);
+      }
+      await retour(quoi);
+      await attendre(5000);
+    }
+    rendre(p.pid, true);
+    console.log(`  Mo ouverture p8 après repos : ${await ouvrir("http://site8.test/p8")} ms`);
+    await attendre(5000);
+    console.log(`  Mo ensuite : ${memoire(p.pid)}`);
+  }
   p.kill();
   await p.fini;
 }
