@@ -2,7 +2,8 @@
 //   npm install --prefix MODULES --ignore-scripts monaco-editor@0.58.0 swagger-ui-dist@5.36.0 plotly.js-dist-min@4.4.0 mermaid@13.0.0
 //   node tests-e2e/memoire.mjs DOSSIER_ESSAIS MODULES [ONGLETS]
 //   node tests-e2e/memoire.mjs --chrome EXECUTABLE MODULES [ONGLETS]   (pour comparer)
-// Windows : mémoire privée, celle du Gestionnaire des tâches. Linux : mémoire partagée répartie entre
+// Windows : mémoire privée en RAM, celle du Gestionnaire des tâches, puis mémoire réservée (octets
+// privés), qui compte aussi ce que Windows a compressé ou écrit sur le disque. Linux : mémoire partagée répartie entre
 // les processus (PSS), à lancer en root, car ceux de la sandbox ne se lisent pas autrement. Le
 // navigateur tourne alors sous « nobody ».
 import assert from "node:assert/strict";
@@ -11,7 +12,7 @@ import fs from "node:fs";
 import http from "node:http";
 import path from "node:path";
 import { setTimeout as attendre } from "node:timers/promises";
-import { WINDOWS, jusqua, lancer, portLibre, relier, temporaire } from "./outils.mjs";
+import { WINDOWS, clavier, jusqua, lancer, portLibre, relier, temporaire } from "./outils.mjs";
 
 const args = process.argv.slice(2);
 const chrome = args[0] === "--chrome" && args.splice(0, 2)[1];
@@ -49,11 +50,11 @@ const HOTES = `MAP *.test 127.0.0.1:${serveur.address().port}, MAP * ~NOTFOUND, 
 
 const COMPTE = WINDOWS ? {} : { uid: 65534, gid: 65534 };
 
-/** Tous les processus : [pid, parent, octets]. Sous Linux, la mémoire n'est lue que pour les nôtres. */
+/** Tous les processus : [pid, parent, octets, octets réservés, sous Windows seulement]. Sous Linux, la mémoire n'est lue que pour les nôtres. */
 function processus() {
   if (WINDOWS) {
     const commande =
-      "Get-CimInstance Win32_PerfRawData_PerfProc_Process | ForEach-Object { \"$($_.IDProcess) $($_.CreatingProcessID) $($_.WorkingSetPrivate)\" }";
+      "Get-CimInstance Win32_PerfRawData_PerfProc_Process | ForEach-Object { \"$($_.IDProcess) $($_.CreatingProcessID) $($_.WorkingSetPrivate) $($_.PrivateBytes)\" }";
     const texte = execFileSync("powershell", ["-NoProfile", "-Command", commande], { encoding: "utf8" });
     return texte.trim().split(/\r?\n/).map((l) => l.split(" ").map(Number));
   }
@@ -75,10 +76,13 @@ function memoire(racine) {
     for (const [pid, parent] of tous) if (notres.has(parent)) notres.add(pid);
   }
   let total = 0;
-  for (const [pid, , octets] of tous.filter((p) => notres.has(p[0]))) {
+  let prives = 0;
+  for (const [pid, , octets, reserves] of tous.filter((p) => notres.has(p[0]))) {
     total += octets ?? 1024 * Number(fs.readFileSync(`/proc/${pid}/smaps_rollup`, "utf8").match(/^Pss:\s+(\d+)/m)[1]);
+    prives += reserves ?? 0;
   }
-  return `${Math.round(total / 2 ** 20)} Mo, ${notres.size} processus`;
+  const mo = (n) => Math.round(n / 2 ** 20);
+  return `${mo(total)} Mo${WINDOWS ? ` (${mo(prives)} Mo réservés)` : ""}, ${notres.size} processus`;
 }
 
 async function mesurer(nom, adresses) {
@@ -93,22 +97,38 @@ async function mesurer(nom, adresses) {
     p.fini = new Promise((ok) => p.on("exit", ok));
   } else {
     // Ouverts par un autre programme, ces sites partiraient sous Tor.
-    fs.writeFileSync(path.join(donnees, "reglages.txt"), adresses.map((a) => `autorise=${new URL(a).hostname}\n`).join(""));
+    fs.writeFileSync(path.join(donnees, "reglages.txt"), [...adresses, `http://site${N}.test/`].map((a) => `autorise=${new URL(a).hostname}\n`).join(""));
     p = lancer(premier, [`--donnees=${donnees}`], { ...env, NAVIGUATEUR_PORT_ESSAIS: String(port), NAVIGUATEUR_ESSAI_HOTES: HOTES }, COMPTE);
   }
   const demander = async (chemin, options) => (await fetch(`http://127.0.0.1:${port}/json/${chemin}`, options)).json();
   await jusqua("démarrage", () => demander("list"));
-  for (const adresse of adresses) {
+  const ouvrir = async (adresse) => {
+    const debut = performance.now();
     if (chrome) await demander(`new?${encodeURIComponent(adresse)}`, { method: "PUT" });
     else await lancer(premier, [`--donnees=${donnees}`, adresse], env, COMPTE).fini;
     const cible = await jusqua(adresse, async () => (await demander("list")).find((c) => c.url === adresse));
     const page = await relier(cible);
     await jusqua(`application prête : ${adresse}`, () => page.evaluer("pret === 1"));
     page.fermer();
-  }
+    return Math.round(performance.now() - debut);
+  };
+  const durees = [];
+  for (const adresse of adresses) durees.push(await ouvrir(adresse));
   await attendre(REPOS);
   const eveilles = (await demander("list")).filter((c) => adresses.includes(c.url)).length;
   console.log(`${nom} : ${memoire(p.pid)}, ${eveilles} onglet(s) éveillé(s) sur ${adresses.length}`);
+  if (WINDOWS && !chrome) {
+    // Au repos : l'utilisateur est passé dans un autre programme depuis plus de 20 secondes.
+    clavier("-Titre", "Naviguateur", "-Touches", "{F15}");
+    clavier("-Titre", "Program Manager", "-Touches", "{F15}");
+    await attendre(60_000);
+    console.log(`${nom}, au repos : ${memoire(p.pid)}`);
+    clavier("-Titre", "Naviguateur", "-Touches", "{F15}");
+    const suivante = `http://site${N}.test/p${N}`;
+    if (adresses.length) console.log(`  ouverture d'une application : ${durees[N - 4]} ms avant, ${await ouvrir(suivante)} ms au retour`);
+    await attendre(5000);
+    console.log(`${nom}, de retour : ${memoire(p.pid)}`);
+  }
   p.kill();
   await p.fini;
 }

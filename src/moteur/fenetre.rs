@@ -4049,6 +4049,8 @@ wrap_window_delegate! {
         }
 
         fn on_window_activation_changed(&self, fenetre: Option<&mut Window>, active: i32) {
+            #[cfg(target_os = "windows")]
+            veille::activite(active == 1);
             if instance().greffe {
                 if let Some(fenetre) = fenetre {
                     greffe::activite(greffe::numero(fenetre), active == 1);
