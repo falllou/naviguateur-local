@@ -38,20 +38,6 @@ jobs:
           python outils/empaqueter.py paquet --cible windows64 --binaires target-essais/release --sortie dist-essais
       - run: npm install --prefix $env:RUNNER_TEMP/apps --ignore-scripts --no-audit --no-fund monaco-editor@0.58.0 swagger-ui-dist@5.36.0 plotly.js-dist-min@4.4.0 mermaid@13.0.0
       - run: node tests-e2e/memoire.mjs dist-essais/naviguateur-windows64 $env:RUNNER_TEMP/apps
-        if: always()
-        timeout-minutes: 8
+        timeout-minutes: 10
         env:
           NAVIGUATEUR_ESSAI_VEILLE: 1800,2
-          ESSAI_REPOS: partages,tout
-      - run: node tests-e2e/memoire.mjs dist-essais/naviguateur-windows64 $env:RUNNER_TEMP/apps
-        if: always()
-        timeout-minutes: 8
-        env:
-          NAVIGUATEUR_ESSAI_VEILLE: 1800,2
-          ESSAI_REPOS: pression,partages,tout
-      - run: node tests-e2e/memoire.mjs dist-essais/naviguateur-windows64 $env:RUNNER_TEMP/apps
-        if: always()
-        timeout-minutes: 8
-        env:
-          NAVIGUATEUR_ESSAI_VEILLE: 1800,2
-          ESSAI_REPOS: partages,tout

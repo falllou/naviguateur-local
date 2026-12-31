@@ -74,7 +74,12 @@ fn delai(rang: usize, general: Duration, surplus: Duration, manque: bool) -> Opt
     (!general.is_zero()).then_some(voulu.min(general))
 }
 
-/// Vrai s'il reste moins d'un dixième de la mémoire du PC.
+/// Vrai s'il reste moins d'un dixième de la mémoire du PC. Au-delà de 16 Go, le seuil ne monte plus :
+/// 2 Go libres suffisent.
+fn presque_pleine(total: u64, libre: u64) -> bool {
+    libre < total.min(16 << 30) / 10
+}
+
 #[cfg(target_os = "windows")]
 #[allow(unsafe_code)]
 fn memoire_manque() -> bool {
@@ -84,21 +89,98 @@ fn memoire_manque() -> bool {
         ..Default::default()
     };
     // SAFETY: `etat` est à nous, et `dwLength` annonce sa vraie taille.
-    unsafe { GlobalMemoryStatusEx(&mut etat) != 0 && etat.dwMemoryLoad >= 90 }
+    let lu = unsafe { GlobalMemoryStatusEx(&mut etat) } != 0;
+    lu && presque_pleine(etat.ullTotalPhys, etat.ullAvailPhys)
 }
 
 #[cfg(not(target_os = "windows"))]
 fn memoire_manque() -> bool {
-    std::fs::read_to_string("/proc/meminfo").is_ok_and(|m| presque_pleine(&m))
+    std::fs::read_to_string("/proc/meminfo").is_ok_and(|m| meminfo_presque_pleine(&m))
 }
 
 #[cfg(any(test, not(target_os = "windows")))]
-fn presque_pleine(meminfo: &str) -> bool {
-    let valeur = |nom: &str| -> Option<u64> {
+fn meminfo_presque_pleine(meminfo: &str) -> bool {
+    let octets = |nom: &str| -> Option<u64> {
         let ligne = meminfo.lines().find_map(|l| l.strip_prefix(nom))?;
-        ligne.split_whitespace().next()?.parse().ok()
+        Some(ligne.split_whitespace().next()?.parse::<u64>().ok()? * 1024)
     };
-    matches!((valeur("MemTotal:"), valeur("MemAvailable:")), (Some(t), Some(d)) if d < t / 10)
+    matches!((octets("MemTotal:"), octets("MemAvailable:")), (Some(t), Some(l)) if presque_pleine(t, l))
+}
+
+/// Temps passé dans un autre programme avant de rendre la mémoire inutile à cet instant.
+#[cfg(target_os = "windows")]
+const DELAI_RENDU: i64 = 20_000;
+
+#[cfg(target_os = "windows")]
+thread_local! {
+    /// Change chaque fois que la fenêtre prend ou perd la main.
+    static PASSAGE: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// La fenêtre prend ou perd la main. Attendre qu'elle la perde évite de gêner une vidéo regardée.
+#[cfg(target_os = "windows")]
+pub fn activite(active: bool) {
+    let passage = PASSAGE.get().wrapping_add(1);
+    PASSAGE.set(passage);
+    if !active {
+        post_delayed_task(ThreadId::UI, Some(&mut Rendre::new(passage)), DELAI_RENDU);
+    }
+}
+
+#[cfg(target_os = "windows")]
+wrap_task! {
+    struct Rendre {
+        passage: u32,
+    }
+
+    impl Task {
+        fn execute(&self) {
+            if PASSAGE.get() == self.passage {
+                rendre_memoire();
+            }
+        }
+    }
+}
+
+/// Laisse Windows reprendre la mémoire que ce processus et ceux du moteur n'utilisent pas à cet
+/// instant. Elle revient seule au premier besoin. Celle qu'ils ont réservée ne change pas.
+#[cfg(target_os = "windows")]
+#[allow(unsafe_code)]
+fn rendre_memoire() {
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
+        TH32CS_SNAPPROCESS,
+    };
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentProcess, OpenProcess, PROCESS_SET_QUOTA, SetProcessWorkingSetSize,
+    };
+    // SAFETY: la poignée est valide pendant l'appel. Les deux tailles au maximum veulent dire « tout ».
+    let rendre = |p: HANDLE| unsafe { SetProcessWorkingSetSize(p, usize::MAX, usize::MAX) };
+    // SAFETY: chaque poignée reçue est vérifiée puis fermée, et `dwSize` annonce la taille de `entree`.
+    unsafe {
+        rendre(GetCurrentProcess());
+        let liste = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if liste == INVALID_HANDLE_VALUE {
+            return;
+        }
+        let mut entree = PROCESSENTRY32W {
+            dwSize: size_of::<PROCESSENTRY32W>() as u32,
+            ..Default::default()
+        };
+        let mut reste = Process32FirstW(liste, &mut entree);
+        while reste != 0 {
+            if entree.th32ParentProcessID == std::process::id() {
+                let enfant = OpenProcess(PROCESS_SET_QUOTA, 0, entree.th32ProcessID);
+                if !enfant.is_null() {
+                    rendre(enfant);
+                    CloseHandle(enfant);
+                }
+            }
+            reste = Process32NextW(liste, &mut entree);
+        }
+        CloseHandle(liste);
+    }
 }
 
 /// Prochaine ronde. Aucune minuterie par onglet : une par minute pour toute la fenêtre.
@@ -285,10 +367,16 @@ mod tests {
 
     #[test]
     fn memoire_presque_pleine() {
+        let go = |n: u64| n << 30;
+        assert!(presque_pleine(go(10), go(1) - 1));
+        assert!(!presque_pleine(go(10), go(1)));
+        // Sur un gros PC, un dixième serait encore beaucoup.
+        assert!(!presque_pleine(go(64), go(2)));
+        assert!(presque_pleine(go(64), go(1)));
         let meminfo = |d| format!("MemTotal:  1000 kB\nMemFree:  1 kB\nMemAvailable:  {d} kB\n");
-        assert!(presque_pleine(&meminfo(99)));
-        assert!(!presque_pleine(&meminfo(100)));
-        assert!(!presque_pleine(""));
+        assert!(meminfo_presque_pleine(&meminfo(99)));
+        assert!(!meminfo_presque_pleine(&meminfo(100)));
+        assert!(!meminfo_presque_pleine(""));
     }
 
     #[test]
